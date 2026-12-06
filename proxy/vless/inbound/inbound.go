@@ -8,6 +8,7 @@ import (
 	"io"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/xtls/xray-core/app/dispatcher"
@@ -581,6 +582,12 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
 		}
 	case "":
 		inbound.CanSpliceCopy = 3
+		if request.Command == protocol.RequestCommandTCP && proxy.IsRAWTransportWithoutSecurity(iConn) {
+			// Plain VLESS over raw TCP carries no per-chunk framing or encryption
+			// after the request header, so the downlink can be handed to the
+			// kernel with splice() once the response header has been written.
+			inbound.CanSpliceCopy = 2
+		}
 		if account.Flow == vless.XRV && (request.Command == protocol.RequestCommandTCP || isMuxAndNotXUDP(request, first)) {
 			return errors.New("account " + account.ID.String() + " is rejected since the client flow is empty. Note that the pure TLS proxy has certain TLS in TLS characters.")
 		}
@@ -611,6 +618,9 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
 		return errors.New("failed to encode response header").Base(err)
 	}
 	clientWriter := encoding.EncodeBodyAddons(bufferWriter, request, requestAddons, trafficState, false, ctx, connection, nil)
+	if inbound.CanSpliceCopy == 2 {
+		clientWriter = &spliceAfterFirstWrite{Writer: clientWriter, inbound: inbound}
+	}
 	bufferWriter.SetFlushNext()
 	link := &transport.Link{Reader: clientReader, Writer: clientWriter}
 
@@ -632,4 +642,25 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
 		return errors.New("failed to dispatch request").Base(err)
 	}
 	return nil
+}
+
+// spliceAfterFirstWrite flips CanSpliceCopy from 2 to 1 once the VLESS
+// response header (buffered with the first payload) has been flushed to the
+// wire. The peer-side copy loop polls this flag and switches to splice().
+type spliceAfterFirstWrite struct {
+	buf.Writer
+	inbound *session.Inbound
+	once    sync.Once
+}
+
+func (w *spliceAfterFirstWrite) WriteMultiBuffer(mb buf.MultiBuffer) error {
+	err := w.Writer.WriteMultiBuffer(mb)
+	if err == nil {
+		w.once.Do(func() {
+			if w.inbound.CanSpliceCopy == 2 {
+				w.inbound.CanSpliceCopy = 1
+			}
+		})
+	}
+	return err
 }
